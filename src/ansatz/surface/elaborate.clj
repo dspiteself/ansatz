@@ -1514,6 +1514,8 @@
             _ (when (mentions-x? T)
                 (elab-error! (str "the result type of " head " depends on its bound value " x)
                              {:form sexpr :type (e/->string T)}))
+            ;; an else branch that is nil or [] takes its element type from the result type
+            _ (when (and e0 (not (numeral? e0))) (unify! est (infer-with-mvars est e0) T))
             tn (type-head-name est T)
             t1 (num-lit-at-type est-x T tn t0)
             e1 (if has-else? (num-lit-at-type est T tn e0) (nil-at-type est sexpr T))
