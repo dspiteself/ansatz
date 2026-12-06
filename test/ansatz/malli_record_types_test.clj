@@ -385,6 +385,85 @@
       (is (m/validate CollOut out))
       (is (= 25 (:ok (am/check-verified! 'ansatz.malli-record-types-test 'mpt-collection-kinds :runs 25)))))))
 
+(def ^:private IntIn [:map [:n [:int {:min 1}]] [:on {:optional true} [:int {:min 1 :max 9}]]
+                      [:z {:optional true} [:int {:min -5 :max 5}]] [:k :int]])
+
+(def ^:private IntOut [:map [:a {:optional true} [:int {:min 1 :max 9}]] [:b [:int {:min 1}]]
+                       [:z {:optional true} [:int {:min -5 :max 5}]]])
+
+(def ^:private bounded-int-cases
+  [['mpt-i-pass '{:a (:on r) :b (:n r) :z (:z r)} [{:b 1} {:a 2 :b 9 :z -1}]]
+   ['mpt-i-literal '{:a 3 :b 5 :z -2} [{:a 3 :b 5 :z -2} {:a 3 :b 5 :z -2}]]
+   ['mpt-i-default '{:b (:n r) :a (:on r 4)} [{:a 4 :b 1} {:a 2 :b 9}]]
+   ['mpt-i-computed '{:b (:n r) :a (+ (:n r) 1) :z (:k r)} [{:a 2 :b 1 :z 3} {:b 9}]]])
+
+(doseq [sym (concat (map first bounded-int-cases) '[mpt-i-bad-literal mpt-i-int-into-nat])]
+  (eval `(m/=> ~sym [:=> [:cat ~IntIn] ~IntOut])))
+
+(deftest test-bounded-ints-under-optional-keys
+  @booted
+  (let [inputs [{:n 1 :k 3} {:n 9 :on 2 :z -1 :k -7}]]
+    (doseq [[sym body expected] bounded-int-cases]
+      (testing (pr-str body)
+        (let [f (define! sym (list 'ansatz.core/defn sym '[r] body))]
+          (is (= expected (mapv f inputs)))
+          (is (every? (partial m/validate IntOut) (map f inputs)))))))
+  (testing "a computed value outside an optional field's range is absent"
+    (is (= {:b 9} ((deref (ns-resolve 'ansatz.malli-record-types-test 'mpt-i-computed)) {:n 9 :k 6}))))
+  (testing "a literal outside the range, and an Int at a Nat range, are refused"
+    (is (thrown-with-msg? Exception #"The literal 7 does not satisfy"
+                          (try (define! 'mpt-i-bad-literal
+                                 '(ansatz.core/defn mpt-i-bad-literal [r] {:b 1 :z 7}))
+                               (catch Exception e (throw (or (ex-cause e) e))))))
+    (is (thrown-with-msg? Exception #"optional position has type Int"
+                          (try (define! 'mpt-i-int-into-nat
+                                 '(ansatz.core/defn mpt-i-int-into-nat [r] {:b 1 :a (:k r)}))
+                               (catch Exception e (throw (or (ex-cause e) e))))))))
+
+(def ^:private WIn [:map [:ys [:vector :string]] [:ne [:vector {:min 1} :string]]
+                    [:one {:optional true} [:vector {:min 1} :string]]])
+
+(def ^:private WOut [:map [:pr [:vector :string]] [:plain {:optional true} [:vector :string]]])
+
+(def ^:private widening-cases
+  [['mpt-w-required '{:pr (:ne r)} [{:pr ["n"]} {:pr ["n" "m"]}]]
+   ['mpt-w-optional '{:pr [] :plain (:ne r)} [{:pr [] :plain ["n"]} {:pr [] :plain ["n" "m"]}]]
+   ['mpt-w-optional-optional '{:pr [] :plain (:one r)} [{:pr []} {:pr [] :plain ["o"]}]]
+   ['mpt-w-empty '{:pr (List.filter (fn [s :- String] (= s "zz")) (:ys r)) :plain []}
+    [{:pr [] :plain []} {:pr [] :plain []}]]])
+
+(doseq [[sym] widening-cases] (eval `(m/=> ~sym [:=> [:cat ~WIn] ~WOut])))
+
+(deftest test-bounded-into-unbounded-and-empty-collections
+  @booted
+  (let [inputs [{:ys ["a"] :ne ["n"]} {:ys [] :ne ["n" "m"] :one ["o"]}]]
+    (doseq [[sym body expected] widening-cases]
+      (testing (str "a bounded value reads as its list at an unbounded field; an empty list is []: "
+                    (pr-str body))
+        (let [f (define! sym (list 'ansatz.core/defn sym '[r] body))]
+          (is (= expected (mapv f inputs)))
+          (is (every? (partial m/validate WOut) (map f inputs)))
+          (is (= 20 (:ok (am/check-verified! 'ansatz.malli-record-types-test sym :runs 20)))))))))
+
+(def ^:private RequiredMaybe [:map [:k [:maybe :string]]])
+
+(def ^:private required-maybe-cases
+  [['mpt-rm-literal '{:k "a"} [{:k "a"} {:k "a"}]]
+   ['mpt-rm-nil '{:k nil} [{:k nil} {:k nil}]]
+   ['mpt-rm-pass '{:k (:o r)} [{:k nil} {:k "o"}]]
+   ['mpt-rm-when '{:k (when (:c r) "w")} [{:k "w"} {:k nil}]]])
+
+(doseq [[sym] required-maybe-cases]
+  (eval `(m/=> ~sym [:=> [:cat [:map [:o {:optional true} :string] [:c :boolean]]] ~RequiredMaybe])))
+
+(deftest test-required-maybe-keys
+  @booted
+  (testing "a required [:maybe T] key takes what an optional key takes, and keeps :k nil"
+    (doseq [[sym body expected] required-maybe-cases]
+      (let [f (define! sym (list 'ansatz.core/defn sym '[r] body))]
+        (is (= expected (mapv f [{:c true} {:o "o" :c false}])) (pr-str body))
+        (is (= 20 (:ok (am/check-verified! 'ansatz.malli-record-types-test sym :runs 20))))))))
+
 (deftest test-scalars-with-properties
   @booted
   (testing "a scalar written with properties translates like the bare tag"
@@ -431,22 +510,3 @@
   (testing "a missing key is refused"
     (is (refused-with? #"leaves out the required key"
                        #(define! 'mpt-pair-short '(ansatz.core/defn mpt-pair-short [s] {:a s}))))))
-
-(def ^:private RequiredMaybe [:map [:k [:maybe :string]]])
-
-(def ^:private required-maybe-cases
-  [['mpt-rm-literal '{:k "a"} [{:k "a"} {:k "a"}]]
-   ['mpt-rm-nil '{:k nil} [{:k nil} {:k nil}]]
-   ['mpt-rm-pass '{:k (:o r)} [{:k nil} {:k "o"}]]
-   ['mpt-rm-when '{:k (when (:c r) "w")} [{:k "w"} {:k nil}]]])
-
-(doseq [[sym] required-maybe-cases]
-  (eval `(m/=> ~sym [:=> [:cat [:map [:o {:optional true} :string] [:c :boolean]]] ~RequiredMaybe])))
-
-(deftest test-required-maybe-keys
-  @booted
-  (testing "a required [:maybe T] key takes what an optional key takes, and keeps :k nil"
-    (doseq [[sym body expected] required-maybe-cases]
-      (let [f (define! sym (list 'ansatz.core/defn sym '[r] body))]
-        (is (= expected (mapv f [{:c true} {:o "o" :c false}])) (pr-str body))
-        (is (= 20 (:ok (am/check-verified! 'ansatz.malli-record-types-test sym :runs 20))))))))
